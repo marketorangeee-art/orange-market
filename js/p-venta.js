@@ -408,6 +408,153 @@
     ].filter(l => l !== '').join('\n');
   }
 
+  /* ── corregir una venta ya hecha ──────────────────────────────────── */
+  //
+  // Equivocarse digitando no debería costar anular el pedido y rehacerlo
+  // entero: se pierde el número, la fecha y los abonos ya registrados.
+  //
+  // La regla que lo hace seguro: los lotes ya asignados NO se vuelven a
+  // repartir. Si la cantidad baja, se sueltan los últimos asignados y ese
+  // producto vuelve al inventario. Si sube, la diferencia queda como faltante
+  // y se asigna con "Completar entrega", que ya existe y muestra de qué lote
+  // sale cada kilo. Así un precio corregido nunca mueve costos viejos.
+
+  function editarDatosVenta(venta) {
+    const clientes = store.todos('clientes')
+      .sort((a, b) => a.nombre.localeCompare(b.nombre))
+      .map(c => ({ valor: c.id, texto: c.nombre }));
+
+    const vendedores = store.todos('vendedores')
+      .sort((a, b) => a.nombre.localeCompare(b.nombre))
+      .map(v => ({ valor: v.nombre, texto: v.nombre }));
+
+    if (!vendedores.some(v => v.valor === venta.vendedor)) {
+      vendedores.unshift({ valor: venta.vendedor || '', texto: venta.vendedor || '—' });
+    }
+
+    ui.formulario({
+      titulo: 'Datos del pedido ' + (venta.numero || 's/n'),
+      campos: [
+        { nombre: 'cliente_id', etiqueta: 'Cliente', tipo: 'select', opciones: clientes },
+        { nombre: 'fecha',      etiqueta: 'Fecha', tipo: 'fecha' },
+        { nombre: 'vendedor',   etiqueta: 'Vendedor', tipo: 'select', opciones: vendedores },
+        { nombre: 'medio_pago', etiqueta: 'Método de pago', tipo: 'select', opciones: MEDIOS },
+        { nombre: 'nota',       etiqueta: 'Nota', tipo: 'area' }
+      ],
+      valores: venta,
+      alGuardar: datos => {
+        venta.cliente_id = datos.cliente_id;
+        venta.fecha = datos.fecha || venta.fecha;
+        venta.vendedor = datos.vendedor;
+        venta.medio_pago = datos.medio_pago;
+        venta.nota = datos.nota;
+        store.guardar('ventas', venta);
+        ui.aviso('Pedido corregido');
+      }
+    });
+  }
+
+  // Suelta de atrás hacia adelante lo que sobre: el último lote que se asignó
+  // es el primero que vuelve al inventario.
+  function soltarSobrante(item, nuevaCantidad) {
+    let sobra = store.kg(store.cubierto(item.id) - nuevaCantidad);
+    if (sobra <= 0) return;
+
+    const consumos = store.donde('consumos', 'venta_item_id', item.id);
+    for (let i = consumos.length - 1; i >= 0 && sobra > 0; i--) {
+      const c = consumos[i];
+      const cant = store.kg(c.cantidad);
+      if (cant <= sobra) {
+        store.anular('consumos', c.id);
+        sobra = store.kg(sobra - cant);
+      } else {
+        c.cantidad = store.kg(cant - sobra);
+        store.guardar('consumos', c);
+        sobra = 0;
+      }
+    }
+  }
+
+  function editarLinea(item) {
+    const p = producto(item.producto_id);
+    const cubierto = store.cubierto(item.id);
+    const hayMas = store.stock(item.producto_id);
+
+    ui.formulario({
+      titulo: p.nombre,
+      campos: [
+        { nombre: 'cantidad', etiqueta: 'Cantidad en ' + fmt.plural(p.unidad),
+          tipo: 'numero', paso: '0.01', requerido: true, autofoco: true,
+          ayuda: `Van entregados <b>${fmt.cant(cubierto, p.unidad)}</b>.
+                  Quedan ${fmt.cant(hayMas, p.unidad)} en inventario.` },
+        { nombre: 'precio_unit', etiqueta: 'Precio de venta por ' + fmt.unidad(p.unidad),
+          tipo: 'numero', paso: '1', requerido: true }
+      ],
+      valores: { cantidad: item.cantidad, precio_unit: item.precio_unit },
+      alGuardar: datos => {
+        const nueva = store.kg(datos.cantidad);
+        soltarSobrante(item, nueva);
+        item.cantidad = nueva;
+        item.precio_unit = store.peso(datos.precio_unit);
+        store.guardar('venta_items', item);
+
+        const falta = store.kg(nueva - store.cubierto(item.id));
+        ui.aviso(falta > 0
+          ? 'Faltan ' + fmt.cant(falta, p.unidad) + ' por asignar'
+          : 'Renglón corregido');
+      }
+    });
+  }
+
+  function quitarLinea(item) {
+    const p = producto(item.producto_id);
+    const vuelve = store.cubierto(item.id);
+
+    ui.confirmar('Quitar ' + p.nombre + ' del pedido',
+      fmt.cant(item.cantidad, p.unidad) + ' a ' + fmt.pesos(item.precio_unit) + '.' +
+      (vuelve > 0 ? ' Vuelven ' + fmt.cant(vuelve, p.unidad) + ' al inventario.' : ''),
+      () => {
+        store.donde('consumos', 'venta_item_id', item.id)
+          .forEach(c => store.anular('consumos', c.id));
+        store.anular('venta_items', item.id);
+        ui.aviso('Renglón quitado');
+      }, 'Quitar');
+  }
+
+  function agregarLinea(venta) {
+    OM.productos.elegir(p => {
+      const anterior = ultimoPrecio(venta.cliente_id, p.id);
+      const hay = store.stock(p.id);
+
+      ui.formulario({
+        titulo: p.nombre,
+        campos: [
+          { nombre: 'cantidad', etiqueta: 'Cantidad en ' + fmt.plural(p.unidad),
+            tipo: 'numero', paso: '0.01', requerido: true, autofoco: true,
+            ayuda: `Hay ${fmt.cant(hay, p.unidad)} en inventario.` },
+          { nombre: 'precio_unit', etiqueta: 'Precio de venta por ' + fmt.unidad(p.unidad),
+            tipo: 'numero', paso: '1', requerido: true }
+        ],
+        valores: { precio_unit: anterior ? anterior.precio : '' },
+        textoGuardar: 'Agregar',
+        alGuardar: datos => {
+          const item = store.guardar('venta_items', {
+            venta_id: venta.id,
+            producto_id: p.id,
+            cantidad: store.kg(datos.cantidad),
+            precio_unit: store.peso(datos.precio_unit)
+          });
+          // Se asigna del lote más viejo, igual que en una venta nueva.
+          const r = store.repartir(p.id, item.cantidad);
+          guardarConsumos(item.id, r.reparto);
+          ui.aviso(r.faltante > 0
+            ? 'Faltan ' + fmt.cant(r.faltante, p.unidad) + ' por asignar'
+            : 'Producto agregado');
+        }
+      });
+    });
+  }
+
   // Anular no borra: marca. El producto vuelve solo a sus lotes porque el
   // stock se deriva de los consumos vivos, y la plata vuelve porque el
   // disponible se deriva de los movimientos vivos. Queda el rastro.
@@ -455,17 +602,22 @@
           const entregado = store.cubierto(it.id);
           const pendiente = store.kg(it.cantidad - entregado);
           return `
-            <div class="fila" style="cursor:default">
-              <div class="fila__cuerpo">
-                <div class="fila__titulo">${esc(p.nombre)}</div>
-                <div class="fila__detalle">
-                  ${fmt.cant(it.cantidad, p.unidad)} × ${fmt.pesos(it.precio_unit)}
-                  ${pendiente > 0
-                    ? `<span class="aviso">· faltan ${fmt.cant(pendiente, p.unidad)}</span>`
-                    : ''}
+            <div style="display:flex;gap:8px;align-items:center">
+              <button class="fila" data-item="${it.id}" style="flex:1;margin-bottom:8px">
+                <div class="fila__cuerpo">
+                  <div class="fila__titulo">${esc(p.nombre)}</div>
+                  <div class="fila__detalle">
+                    ${fmt.cant(it.cantidad, p.unidad)} × ${fmt.pesos(it.precio_unit)}
+                    ${pendiente > 0
+                      ? `<span class="aviso">· faltan ${fmt.cant(pendiente, p.unidad)}</span>`
+                      : ''}
+                  </div>
                 </div>
-              </div>
-              <div class="fila__valor monto">${fmt.pesos(it.cantidad * it.precio_unit)}</div>
+                <div class="fila__valor monto">${fmt.pesos(it.cantidad * it.precio_unit)}</div>
+              </button>
+              <button class="boton boton--peligro" data-quitar="${it.id}"
+                      style="min-height:40px;padding:0 12px;margin-bottom:8px"
+                      title="Quitar del pedido">✕</button>
             </div>`;
         }).join('');
 
@@ -487,7 +639,22 @@
             ${falta > 0 ? '<div class="aviso" style="margin-top:8px">⚠ Entrega incompleta.</div>' : ''}
           </div>
 
+          ${abonado > total ? `
+            <div class="tarjeta" style="border-color:rgba(255,181,61,.4)">
+              <div class="aviso">El cliente abonó ${fmt.pesos(abonado - total)} de más.</div>
+              <div class="tenue" style="margin-top:4px">
+                El pedido bajó de valor después del abono. Queda a favor del cliente.
+              </div>
+            </div>` : ''}
+
+          <div class="tenue" style="font-size:13px;margin:4px 2px 10px">
+            Tocá un renglón para corregir la cantidad o el precio.
+          </div>
           ${filas}
+
+          <button class="boton boton--fantasma boton--bloque" id="agregar-item">
+            + Agregar producto al pedido
+          </button>
 
           <div class="tarjeta" style="margin-top:12px">
             <div class="tarjeta__titulo">Utilidad de este pedido</div>
@@ -513,6 +680,8 @@
           </button>
           ${saldo > 0 ? '<button class="boton boton--fantasma boton--bloque" id="abonar" style="margin-top:10px">Registrar abono</button>' : ''}
           ${falta > 0 ? '<button class="boton boton--fantasma boton--bloque" id="completar" style="margin-top:10px">Completar entrega</button>' : ''}
+          <button class="boton boton--fantasma boton--bloque" id="datos"
+                  style="margin-top:10px">Editar cliente, fecha y vendedor</button>
 
           <button class="boton boton--peligro boton--bloque" id="anular"
                   style="margin-top:28px">Anular este pedido</button>`;
@@ -546,6 +715,15 @@
         if (completar) completar.onclick = () => completarEntrega(venta);
 
         cont.querySelector('#anular').onclick = () => anularVenta(venta);
+        cont.querySelector('#datos').onclick = () => editarDatosVenta(venta);
+        cont.querySelector('#agregar-item').onclick = () => agregarLinea(venta);
+
+        cont.querySelectorAll('[data-item]').forEach(b => {
+          b.onclick = () => editarLinea(store.uno('venta_items', b.dataset.item));
+        });
+        cont.querySelectorAll('[data-quitar]').forEach(b => {
+          b.onclick = () => quitarLinea(store.uno('venta_items', b.dataset.quitar));
+        });
       }
     };
   }
