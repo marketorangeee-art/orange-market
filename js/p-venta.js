@@ -337,6 +337,18 @@
 
   function guardarConsumos(venta_item_id, reparto) {
     reparto.filter(r => r.cantidad > 0).forEach(r => {
+      // Si ya había salido de ese mismo lote, se suma al renglón que existe en
+      // vez de abrir otro: al corregir una venta varias veces quedarían
+      // repetidos, y el informe mostraría la misma línea dos veces.
+      const existente = store.donde('consumos', 'venta_item_id', venta_item_id)
+        .find(c => c.lote_id === r.lote_id);
+
+      if (existente) {
+        existente.cantidad = store.kg(store.kg(existente.cantidad) + store.kg(r.cantidad));
+        store.guardar('consumos', existente);
+        return;
+      }
+
       const lote = store.lotes().find(l => l.id === r.lote_id);
       store.guardar('consumos', {
         venta_item_id: venta_item_id,
@@ -485,8 +497,8 @@
       campos: [
         { nombre: 'cantidad', etiqueta: 'Cantidad en ' + fmt.plural(p.unidad),
           tipo: 'numero', paso: '0.01', requerido: true, autofoco: true,
-          ayuda: `Van entregados <b>${fmt.cant(cubierto, p.unidad)}</b>.
-                  Quedan ${fmt.cant(hayMas, p.unidad)} en inventario.` },
+          ayuda: `Lleva <b>${fmt.cant(cubierto, p.unidad)}</b> sacados del inventario.
+                  Quedan ${fmt.cant(hayMas, p.unidad)} disponibles.` },
         { nombre: 'precio_unit', etiqueta: 'Precio de venta por ' + fmt.unidad(p.unidad),
           tipo: 'numero', paso: '1', requerido: true }
       ],
@@ -498,9 +510,18 @@
         item.precio_unit = store.peso(datos.precio_unit);
         store.guardar('venta_items', item);
 
+        // Si la cantidad sube y hay inventario, se asigna en el acto. Corregir
+        // antes de entregar no es una entrega a medias: es decir qué se va a
+        // entregar de verdad, y no debería costar un paso aparte.
+        const sube = store.kg(nueva - store.cubierto(item.id));
+        if (sube > 0) {
+          const r = store.repartir(item.producto_id, sube);
+          guardarConsumos(item.id, r.reparto);
+        }
+
         const falta = store.kg(nueva - store.cubierto(item.id));
         ui.aviso(falta > 0
-          ? 'Faltan ' + fmt.cant(falta, p.unidad) + ' por asignar'
+          ? 'No hay stock para ' + fmt.cant(falta, p.unidad)
           : 'Renglón corregido');
       }
     });

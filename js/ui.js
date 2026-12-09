@@ -8,7 +8,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.8';
+  const VERSION = '1.9';
   const store = OM.store;
 
   /* ── formato ──────────────────────────────────────────────────────── */
